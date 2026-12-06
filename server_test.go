@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -41,10 +42,17 @@ type tclient struct {
 	id   string
 }
 
-func dialRaw(t *testing.T, url string) *websocket.Conn {
+func dialRaw(t *testing.T, url string) *websocket.Conn { return dialFrom(t, url, "") }
+
+// dialFrom connects as if from ip (via X-Forwarded-For; the hub must have trustProxy on).
+func dialFrom(t *testing.T, url, ip string) *websocket.Conn {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, url, nil)
+	var opts *websocket.DialOptions
+	if ip != "" {
+		opts = &websocket.DialOptions{HTTPHeader: http.Header{"X-Forwarded-For": {"6.6.6.6, " + ip}}}
+	}
+	conn, _, err := websocket.Dial(ctx, url, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,9 +61,11 @@ func dialRaw(t *testing.T, url string) *websocket.Conn {
 }
 
 // device connects with a fresh keypair and completes the handshake.
-func device(t *testing.T, url string) *tclient {
+func device(t *testing.T, url string) *tclient { return deviceFrom(t, url, "") }
+
+func deviceFrom(t *testing.T, url, ip string) *tclient {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	c := &tclient{t: t, conn: dialRaw(t, url)}
+	c := &tclient{t: t, conn: dialFrom(t, url, ip)}
 	c.write(out{"type": "hello", "pubkey": base64.StdEncoding.EncodeToString(pub)})
 	ch := c.read("challenge")
 	nonce, _ := base64.StdEncoding.DecodeString(ch["nonce"].(string))
@@ -210,13 +220,14 @@ func TestTrustedSecretSkipsConsent(t *testing.T) {
 }
 
 func TestCodeChangesAfterWrongGuesses(t *testing.T) {
-	_, url, _ := testServer(t)
+	h, url, _ := testServer(t)
+	h.trustProxy = true
 	a := device(t, url)
 	old := a.newCode()
 
-	// Each guess comes from a fresh keypair, like an attacker rotating device IDs.
+	// Each guess comes from a fresh keypair and IP, like a botnet rotating device IDs.
 	for i := 0; i < maxCodeGuesses; i++ {
-		g := device(t, url)
+		g := deviceFrom(t, url, fmt.Sprintf("10.0.0.%d", i))
 		g.write(out{"type": "connect", "to": a.id, "code": "000000000"})
 		if r := g.read("rejected"); r["reason"] != "denied" {
 			t.Fatalf("guess %d: %v", i, r)
@@ -351,5 +362,75 @@ func TestSessionCarriesTurnCredentials(t *testing.T) {
 	mac.Write([]byte(user))
 	if ice["credential"] != base64.StdEncoding.EncodeToString(mac.Sum(nil)) {
 		t.Fatalf("bad credential %v", ice)
+	}
+}
+
+func TestWrongCodesLimitedPerIP(t *testing.T) {
+	h, url, advance := testServer(t)
+	h.trustProxy = true
+	a := device(t, url)
+	code := a.newCode()
+	for i := 0; i < maxWrongPerIP; i++ {
+		g := deviceFrom(t, url, "7.7.7.7") // new keypair each time: the IP is what's counted
+		g.write(out{"type": "connect", "to": a.id, "code": "000000000"})
+		g.read("rejected")
+	}
+	// Even the right code is refused from that IP now, and A's code hasn't changed.
+	g := deviceFrom(t, url, "7.7.7.7")
+	g.write(out{"type": "connect", "to": a.id, "code": code})
+	if r := g.read("rejected"); r["reason"] != "rate_limited" {
+		t.Fatalf("got %v", r)
+	}
+	// The window passes and the same IP can try again.
+	advance(ipWindow + time.Second)
+	g.write(out{"type": "connect", "to": a.id, "code": a.newCode()}) // the old code expired with the window
+	a.read("incoming")
+}
+
+func TestMessageFloodCloses(t *testing.T) {
+	_, url, _ := testServer(t)
+	c := device(t, url)
+	for i := 0; i <= msgBurst; i++ {
+		c.write(out{"type": "end", "sessionId": "x"}) // ignored silently, so no replies pile up
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var m map[string]any
+	if err := wsjson.Read(ctx, c.conn, &m); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("want policy-violation close, got %v %v", m, err)
+	}
+}
+
+func TestConnsPerIPLimited(t *testing.T) {
+	_, url, _ := testServer(t)
+	for i := 0; i < maxConnsPerIP; i++ {
+		dialRaw(t, url)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, resp, err := websocket.Dial(ctx, url, nil)
+	if err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("want 429, got %v", err)
+	}
+}
+
+func TestListTrustedAndRevoke(t *testing.T) {
+	_, url, _ := testServer(t)
+	a, b := device(t, url), device(t, url)
+	a.write(out{"type": "list_trusted"})
+	if d := a.read("trusted")["devices"].([]any); len(d) != 0 {
+		t.Fatalf("want empty list, got %v", d)
+	}
+	trustB(a, b, "correct horse")
+	a.write(out{"type": "list_trusted"})
+	d := a.read("trusted")["devices"].([]any)
+	if len(d) != 1 || d[0].(map[string]any)["deviceId"] != b.id {
+		t.Fatalf("got %v", d)
+	}
+	a.write(out{"type": "untrust", "deviceId": b.id})
+	a.read("untrusted")
+	a.write(out{"type": "list_trusted"})
+	if d := a.read("trusted")["devices"].([]any); len(d) != 0 {
+		t.Fatalf("revoked helper still listed: %v", d)
 	}
 }

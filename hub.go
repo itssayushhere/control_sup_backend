@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,7 +24,12 @@ import (
 
 const (
 	codeTTL          = 10 * time.Minute
-	maxCodeGuesses   = 5 // wrong guesses from any device before the code is replaced
+	maxCodeGuesses   = 20 // wrong guesses from all IPs before the code is replaced; the per-IP limit below does the real work
+	maxWrongPerIP    = 5  // wrong codes one IP may send per ipWindow, so one attacker can't keep rotating A's code
+	ipWindow         = 10 * time.Minute
+	maxConnsPerIP    = 20  // open sockets per IP
+	msgBurst         = 200 // messages one socket may send per msgWindow (a session's ICE trickle is ~10-50)
+	msgWindow        = 10 * time.Second
 	maxSecretGuesses = 5 // wrong secrets from one trusted device before A stops trusting it
 	minSecret        = 8
 	// shortcut: coturn rejects these after 24h, so a call running longer can't refresh its TURN relay; send fresh creds mid-session if that matters.
@@ -57,8 +64,18 @@ type out map[string]any
 
 type client struct {
 	id   string
+	ip   string
 	conn *websocket.Conn
 	q    chan out
+	// Read loop only, so no lock.
+	msgN     int
+	msgReset time.Time
+}
+
+// ipCount is a fixed-window counter of wrong codes from one IP.
+type ipCount struct {
+	n     int
+	reset time.Time
 }
 
 // send never blocks the hub: a client too slow to drain its queue is dropped.
@@ -111,6 +128,9 @@ type hub struct {
 	secretWrong map[string]int // "owner peer" -> wrong secrets in a row
 	iceURLs     []string       // STUN/TURN URLs handed to both sides at session start
 	turnSecret  string         // coturn static-auth-secret; empty = no TURN credentials
+	trustProxy  bool           // take the client IP from X-Forwarded-For (only behind a proxy you run)
+	ipConns     map[string]int
+	ipWrong     map[string]*ipCount
 }
 
 func newHub(st *store) *hub {
@@ -122,10 +142,43 @@ func newHub(st *store) *hub {
 		pending:     map[string]*request{},
 		sessions:    map[string]*session{},
 		secretWrong: map[string]int{},
+		ipConns:     map[string]int{},
+		ipWrong:     map[string]*ipCount{},
 	}
 }
 
+// clientIP is the address limits are counted against. Behind a proxy, the last
+// X-Forwarded-For entry is the one our proxy appended, so the client can't forge it.
+func (h *hub) clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); h.trustProxy && xff != "" {
+		parts := strings.Split(xff, ",")
+		return strings.TrimSpace(parts[len(parts)-1])
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
 func (h *hub) serveWS(w http.ResponseWriter, r *http.Request) {
+	ip := h.clientIP(r)
+	h.mu.Lock()
+	if h.ipConns[ip] >= maxConnsPerIP {
+		h.mu.Unlock()
+		http.Error(w, "too many connections", http.StatusTooManyRequests)
+		return
+	}
+	h.ipConns[ip]++
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		if h.ipConns[ip]--; h.ipConns[ip] <= 0 {
+			delete(h.ipConns, ip)
+		}
+		h.mu.Unlock()
+	}()
+
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
@@ -139,7 +192,7 @@ func (h *hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c := &client{id: id, conn: conn, q: make(chan out, 32)}
+	c := &client{id: id, ip: ip, conn: conn, q: make(chan out, 32)}
 	go c.writeLoop(ctx)
 	h.register(c)
 	defer h.unregister(c)
@@ -147,6 +200,13 @@ func (h *hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	for {
 		var m msg
 		if err := wsjson.Read(ctx, conn, &m); err != nil {
+			return
+		}
+		if now := h.now(); now.After(c.msgReset) {
+			c.msgN, c.msgReset = 0, now.Add(msgWindow)
+		}
+		if c.msgN++; c.msgN > msgBurst {
+			conn.Close(websocket.StatusPolicyViolation, "too many messages")
 			return
 		}
 		h.handle(c, m)
@@ -214,6 +274,14 @@ func (h *hub) handle(c *client, m msg) {
 		h.end(c, m)
 	case "untrust":
 		h.untrust(c, m.DeviceID)
+	case "list_trusted":
+		list, err := h.store.listTrusted(c.id)
+		if err != nil {
+			log.Print(err)
+			c.send(out{"type": "error", "reason": "internal"})
+			return
+		}
+		c.send(out{"type": "trusted", "devices": list})
 	default:
 		c.send(out{"type": "error", "reason": "unknown type"})
 	}
@@ -246,11 +314,18 @@ func (h *hub) connect(c *client, m msg) {
 
 	ok := secretOK
 	if m.Secret == "" {
+		if h.ipBlocked(c.ip) {
+			c.send(out{"type": "rejected", "reason": "rate_limited"})
+			return
+		}
 		otc := h.codes[m.To]
 		ok = otc != nil && h.now().Before(otc.expires) && subtle.ConstantTimeCompare([]byte(otc.code), []byte(m.Code)) == 1
 		if ok {
 			delete(h.codes, m.To) // single use
-		} else if otc != nil {
+		} else {
+			h.countWrong(c.ip)
+		}
+		if !ok && otc != nil {
 			// Count guesses per code, not per device: new keypairs are free,
 			// so a per-device limit could be dodged. No one is locked out;
 			// the code just changes and A reads the new one to the real visitor.
@@ -401,6 +476,30 @@ func (h *hub) endSession(id string, s *session) {
 	delete(h.sessions, id)
 	s.a.send(out{"type": "ended", "sessionId": id})
 	s.b.send(out{"type": "ended", "sessionId": id})
+}
+
+// ipBlocked says whether ip has used up its wrong codes for this window. Caller holds h.mu.
+func (h *hub) ipBlocked(ip string) bool {
+	w := h.ipWrong[ip]
+	return w != nil && h.now().Before(w.reset) && w.n >= maxWrongPerIP
+}
+
+// countWrong records one wrong code from ip. Caller holds h.mu.
+func (h *hub) countWrong(ip string) {
+	now := h.now()
+	if len(h.ipWrong) > 10_000 { // drop expired windows so the map can't grow forever
+		for k, w := range h.ipWrong {
+			if now.After(w.reset) {
+				delete(h.ipWrong, k)
+			}
+		}
+	}
+	w := h.ipWrong[ip]
+	if w == nil || now.After(w.reset) {
+		w = &ipCount{reset: now.Add(ipWindow)}
+		h.ipWrong[ip] = w
+	}
+	w.n++
 }
 
 func randomID() string {

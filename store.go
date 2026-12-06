@@ -26,7 +26,12 @@ func openStore(path string) (*store, error) {
 	return &store{db}, err
 }
 
+// Each hash takes 64 MB; at most this many run at once, so a flood of set_secret can't exhaust memory.
+var hashSlots = make(chan struct{}, 4)
+
 func hashSecret(secret string, salt []byte) []byte {
+	hashSlots <- struct{}{}
+	defer func() { <-hashSlots }()
 	return argon2.IDKey([]byte(secret), salt, 1, 64*1024, 4, 32)
 }
 
@@ -58,6 +63,26 @@ func (s *store) trust(owner, peer string, perms []string) error {
 func (s *store) untrust(owner, peer string) error {
 	_, err := s.db.Exec(`DELETE FROM trusted WHERE owner = ? AND peer = ?`, owner, peer)
 	return err
+}
+
+// listTrusted returns every device owner trusts, with the powers it granted, so owner can review and revoke them.
+func (s *store) listTrusted(owner string) ([]out, error) {
+	rows, err := s.db.Query(`SELECT peer, perms FROM trusted WHERE owner = ? ORDER BY peer`, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []out{}
+	for rows.Next() {
+		var peer, j string
+		if err := rows.Scan(&peer, &j); err != nil {
+			return nil, err
+		}
+		perms := []string{}
+		json.Unmarshal([]byte(j), &perms)
+		list = append(list, out{"deviceId": peer, "perms": perms})
+	}
+	return list, rows.Err()
 }
 
 // trustedPerms returns the powers owner granted peer, and whether peer is trusted at all.

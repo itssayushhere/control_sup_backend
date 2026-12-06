@@ -36,7 +36,7 @@ The handshake must finish within 10 seconds or the socket is closed.
 ## Connection flow ([hub.go](hub.go))
 
 1. **A** sends `new_code` and gets a 9-digit code that lasts 10 minutes and works once. A reads it out to B.
-2. **B** sends `connect{to: A_id, code}`. After 5 wrong guesses (from any device) the code is replaced with a new one.
+2. **B** sends `connect{to: A_id, code}`. One IP may send 5 wrong codes per 10 minutes; after that it gets `rejected{reason: rate_limited}`. After 20 wrong guesses in total (from any IP) the code is replaced with a new one.
 3. **A** gets `incoming{requestId, from, needsConsent:true}` and shows an "Allow?" prompt.
 4. **A** sends `consent{requestId, accept, trust, perms}`.
    - Allowed perms: `view, voice, control, clipboard, files_send, files_receive, terminal`.
@@ -50,15 +50,24 @@ The handshake must finish within 10 seconds or the socket is closed.
 - A sets a password with `set_secret{secret}` (8 characters minimum) and gets back `secret_set`.
 - If A trusted B earlier, B can send `connect{to, secret}`. The session starts with no prompt, using the permissions A saved.
 - After 5 wrong secrets from B, A's trust in B is removed automatically and A gets `untrusted{deviceId, reason}`.
+- A can list the devices it trusts with `list_trusted` and gets `trusted{devices: [{deviceId, perms}]}`.
 - A can remove trust itself with `untrust{deviceId}`, which also ends any open session with that device.
 
 ### Message reference
 
-**Client → server:** `hello, auth, new_code, set_secret, connect, consent, signal, end, untrust`
+**Client → server:** `hello, auth, new_code, set_secret, connect, consent, signal, end, untrust, list_trusted`
 
-**Server → client:** `challenge, authed, code, incoming, cancelled, rejected, session, signal, ended, untrusted, secret_set, error`
+**Server → client:** `challenge, authed, code, incoming, cancelled, rejected, session, signal, ended, untrusted, trusted, secret_set, error`
 
-`rejected.reason` is one of `unavailable`, `denied` (wrong code or secret, which get the same reply on purpose), or `declined`.
+`rejected.reason` is one of `unavailable`, `denied` (wrong code or secret, which get the same reply on purpose), `declined`, or `rate_limited`.
+
+### Limits
+
+- 20 open sockets per IP (more get HTTP 429).
+- 200 messages per socket per 10 seconds (more close the socket).
+- 5 wrong codes per IP per 10 minutes.
+- At most 4 argon2 hashes at once (64 MB each).
+- HTTP header timeout 10 s, idle timeout 120 s.
 
 ## What a frontend has to do
 
@@ -81,6 +90,7 @@ See [.env.example](.env.example).
 | `TLS_CERT` / `TLS_KEY` | only if no proxy handles TLS | Cert and key paths. Leave empty for local development, or if Caddy or nginx sits in front. |
 | `ICE_URLS` | **yes for real use** | STUN/TURN URLs, comma-separated |
 | `TURN_SECRET` | if you use TURN | Must match `static-auth-secret` in the **coturn** config, which also needs `use-auth-secret` |
+| `TRUST_PROXY` | only behind your own proxy | `true` makes the limits use the client IP from `X-Forwarded-For`. Leave it off without a proxy, or clients could fake their IP. |
 | `WEB_DIR` | to use the web app | Folder with the Flutter web build (`../control_sup_frontend/build/web`). Served at `/`, on the same origin as `/ws`, because the websocket library rejects browsers from other origins. |
 
 ### Running locally
@@ -100,12 +110,10 @@ go test ./...
 
 ## Roadmap
 
-1. **Done:** auth, pairing codes, consent, trusted devices, relaying of signaling messages, TURN credentials, TLS.
+1. **Done:** auth, pairing codes, consent, trusted devices (list and revoke), relaying of signaling messages, TURN credentials, TLS, rate limits.
 2. **Next for the backend:**
    - Dockerfile
-   - Rate limits on connections and messages
    - Refreshing TURN credentials during a session (they expire after 24h)
-   - A way for clients to list their trusted devices (no message for that yet)
 3. **Frontend MVP:** a Tauri/Electron app with the keypair, handshake and code flow, view-only screen sharing over WebRTC, and the visitor's ID/code UI.
 4. **Remote control:** an input data channel, OS input injection, and enforcing the permissions on A's side.
 5. **Extras:** clipboard, file transfer, terminal and voice, each tied to its permission.

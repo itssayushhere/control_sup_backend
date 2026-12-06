@@ -1,3 +1,4 @@
 .env
 .vibe-wise/
 *.db
+/signaling
